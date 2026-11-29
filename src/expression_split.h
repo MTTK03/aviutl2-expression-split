@@ -1,5 +1,5 @@
 // expression_split.h
-// 「表情をセリフと立ち絵の頭で分割」の中身。プラグイン(plugin.c)と、AviUtl2 を使わない試しのプログラム(公開していない)で同じものを使う。
+// 「表情分割」の中身。プラグイン(plugin.c)と、AviUtl2 を使わない試しのプログラム(公開していない)で同じものを使う。
 // 使い方: ss_run_create → 1 つ目の編集の中で ss_run_split → ss_run_needs_restore なら 2 つ目の編集の中で ss_run_restore
 //         → ss_run_message で結果の文を受け取って出す → ss_run_destroy
 #pragma once

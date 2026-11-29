@@ -1,6 +1,6 @@
 // plugin.c
 // AviUtl2 の汎用プラグイン(expression_split.aux2)の入口。レイヤー編集のオブジェクトの右クリックのメニューに
-// 「表情をセリフと立ち絵の頭で分割」を足す。中身は expression_split.c。メニューから呼ばれたら、
+// 「表情分割」を足す。中身は expression_split.c。メニューから呼ばれたら、
 //   1. 編集(call_edit_section_param)の中で分ける(この 1 つの編集が、元に戻す 1 回分になる。SDK の説明)
 //   2. 作れなかったものがあれば、もう 1 つの編集で、そのオブジェクトを消す前の形に作り直す
 //      (同じ編集の中で作ったオブジェクトは消してはいけない、と SDK にある)
@@ -27,7 +27,7 @@
 // 使う関数(register_object_menu_param・get_host_app_window・get_object_section_num など)は、どれもこの版より前の SDK にある。
 // 本物の AviUtl2 で動かしたのは 2.1.20(2012000)
 #define SS_MIN_VERSION 2011901u
-#define SS_TITLE L"表情をセリフと立ち絵の頭で分割"
+#define SS_TITLE L"表情分割"
 #define SS_VERSION L"0.3.0"
 
 static struct aviutl2_edit_handle *g_edit = NULL;
