@@ -19,9 +19,17 @@
 // 分け方: オブジェクトの中身の文(get_object_alias)の見出しの部分の frame= を区間の長さ(0,長さ-1)に書き換え、layer=・scene=・focus= を除いて、
 //   元を消してから区間ごとに create_object_from_alias で作る。作ったものは、位置と効果 0 の値を読み直して確かめる。
 //   1 つでも作れない・合わないときは、そこで止め、2 つ目の編集でそのオブジェクトを消す前の形に作り直す(ss_run_restore)
+//
+// 「表情分割(中間点)」(0.4.0 から。ss_run_use_midpoints): パーツ上書き@PSDToolKit だけを、分けずに、上の決まりで分ける所と同じ所に
+//   中間点を打つ(create_object_section)。パーツ1〜16 は、どの点も元の値のまま瞬間移動にする(区間ごとに表情を変えられる)。
+//   分けると、PSDToolKit の sub-ぼよん・sub-ずいっ が、分けた頭ごとに動き直す(オブジェクトの頭からの時間で動くため)。中間点なら頭は 1 つのまま。
+//   パーツ上書き@<名前>.ptk と表情パレットは、値が一覧から選ぶもの(--select)で、中間点ごとに変えられないので、そのままにする。
+//   打ったあと、中間点の数と位置・パーツ1〜16 の値・ほかの値が変わっていないことを読み直して確かめる。合わないときは、そこで止め、
+//   同じ編集の中で、そのオブジェクトを消して元の文から作り直す(作ったものは消さないので、SDK の決まりに合う)
 
 #include "expression_split.h"
 
+#include <limits.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -59,8 +67,12 @@ enum fail_reason {
   fail_delete = 2,   // 元を消せなかった(何も変えていない)
   fail_create = 3,   // 作れなかった
   fail_position = 4, // 作ったものの位置が違った
-  fail_value = 5,    // 作ったものの値が違った
+  fail_value = 5,    // 作ったものの値が違った(中間点: パーツ1〜16 を瞬間移動にできなかった)
+  fail_other = 6,    // 中間点: パーツ1〜16 のほかの値が変わった
+  fail_api = 7,      // 中間点: 中間点を打つ関数などが無い(何も変えていない)
 };
+
+enum { NPARTS = 16 }; // パーツ上書き@PSDToolKit のパーツ1〜16
 
 static char const s_palette_suffix[] = "@表情パレット";
 static char const s_ptk_prefix[] = "パーツ上書き@";
@@ -70,6 +82,8 @@ static char const s_line_effect[] = "セリフ準備@PSDToolKit";
 static char const s_stand_effect[] = "PSDファイル@PSDToolKit";
 static char const s_key_effect[] = "effect.name";
 static char const s_key_chara[] = "キャラクターID";
+static wchar_t const s_ptk_psd_effect_w[] = L"パーツ上書き@PSDToolKit";
+static char const s_instant[] = "瞬間移動";
 
 // ---------------------------------------------------------------- 文字列
 
@@ -486,6 +500,7 @@ struct piece {
 struct ss_run {
   bool ran;
   bool oom;
+  bool mid_mode; // 「表情分割(中間点)」(ss_run_use_midpoints)
   double fps;
   int scene_objects;  // 今のシーンのオブジェクトの数
   int unreadable;     // 中身を読めなかったオブジェクト
@@ -493,6 +508,8 @@ struct ss_run {
   bool used_focus;    // 選んだものが無く、設定の画面のオブジェクトを使った
   int not_target;     // 選んだものの中の、表情パレット・パーツ上書き ではないもの
   int no_chara;       // キャラクターID が空のパーツ上書き
+  int mid_list;       // 中間点: 選んだものの中の、パーツ上書き@<名前>.ptk・表情パレット(値が一覧から選ぶもので、区切れない)
+  int has_mid;        // 中間点: 選んだものの中の、もう中間点のあるパーツ上書き@PSDToolKit
   struct grp *grps;
   int ngrp, capgrp;
   int total_cut, objects_split, objects_planned;
@@ -501,7 +518,9 @@ struct ss_run {
   int fail_kind;
   char *fail_chara;
   int fail_layer, fail_start, fail_end;
-  int fail_piece, fail_npiece; // 何個目で止まったか(1 から)・分けると何個
+  int fail_piece, fail_npiece; // 何個目で止まったか(1 から)・分けると何個(中間点: 何か所目か、パーツの番号・打つと何か所)
+  char *fail_detail;           // 中間点: 合わなかった中身(結果の文に添える。無ければ NULL)
+  bool fail_changed;           // 中間点: 止めたオブジェクトを変えていた(作り直しが要った)
   int left_unsplit;            // 止めたので分けなかったオブジェクト
   char *restore_alias;         // 消す前の形の文(長さだけ書き換えたもの)。作り直しが要るときだけ
   wchar_t *restore_name;
@@ -515,6 +534,12 @@ struct ss_run {
 
 struct ss_run *ss_run_create(void) { return (struct ss_run *)calloc(1, sizeof(struct ss_run)); }
 
+void ss_run_use_midpoints(struct ss_run *run) {
+  if (run) {
+    run->mid_mode = true;
+  }
+}
+
 void ss_run_destroy(struct ss_run *run) {
   if (!run) {
     return;
@@ -524,6 +549,7 @@ void ss_run_destroy(struct ss_run *run) {
   }
   free(run->grps);
   free(run->fail_chara);
+  free(run->fail_detail);
   free(run->restore_alias);
   free(run->restore_name);
   free(run->created);
@@ -1086,6 +1112,392 @@ cleanup:
   return ok;
 }
 
+// ---------------------------------------------------------------- 中間点で区切る(「表情分割(中間点)」)
+
+static void fmt_time(char *buf, size_t sz, int frame, double fps);
+
+static void set_detail(struct ss_run *run, char const *fmt, ...) {
+  char tmp[512];
+  va_list ap;
+  va_start(ap, fmt);
+  int n = vsnprintf(tmp, sizeof(tmp), fmt, ap);
+  va_end(ap);
+  if (n < 0) {
+    return;
+  }
+  free(run->fail_detail);
+  run->fail_detail = dup_s(tmp);
+}
+
+// 文の一部を、結果の文に添えるために短くする(UTF-8 の文字の途中では切らない。改行の前まで。切ったら「…」を付ける)
+static void clip_utf8(char *dst, size_t cap, char const *s, size_t n) {
+  size_t const limit = cap > 4 ? cap - 4 : 0;
+  size_t k = 0;
+  size_t i = 0;
+  while (i < n && s[i] != '\r' && s[i] != '\n') {
+    unsigned char c = (unsigned char)s[i];
+    size_t w = c < 0x80 ? 1 : (c >= 0xF0 ? 4 : (c >= 0xE0 ? 3 : (c >= 0xC0 ? 2 : 1)));
+    if (i + w > n || k + w > limit) {
+      break;
+    }
+    memcpy(dst + k, s + i, w);
+    k += w;
+    i += w;
+  }
+  if (i < n && s[i] != '\r' && s[i] != '\n' && k + 3 < cap) {
+    memcpy(dst + k, "\xE2\x80\xA6", 3);
+    k += 3;
+  }
+  dst[k] = '\0';
+}
+
+// 数(-?数字[.数字])を読む。C の strtod は、AviUtl2 が決めた地域の書き方で小数点が変わるかもしれないので使わない
+static bool parse_num(char const *s, char const **end, double *out) {
+  char const *p = s;
+  bool neg = false;
+  if (*p == '-') {
+    neg = true;
+    p++;
+  }
+  double v = 0.0;
+  bool any = false;
+  while (*p >= '0' && *p <= '9') {
+    v = v * 10.0 + (double)(*p - '0');
+    p++;
+    any = true;
+  }
+  if (*p == '.') {
+    p++;
+    double f = 0.1;
+    while (*p >= '0' && *p <= '9') {
+      v += (double)(*p - '0') * f;
+      f *= 0.1;
+      p++;
+      any = true;
+    }
+  }
+  if (!any) {
+    return false;
+  }
+  *out = neg ? -v : v;
+  *end = p;
+  return true;
+}
+
+static bool num_eq(double a, double b) {
+  double d = a - b;
+  return d < 1e-9 && d > -1e-9;
+}
+
+// 値が「v,v,…,v,瞬間移動[,…]」(v が count 個で、どれも元の値 want と同じ数)か
+static bool instant_same(char const *got, char const *want, int count) {
+  char const *e = NULL;
+  double w = 0.0;
+  if (!parse_num(want, &e, &w) || *e != '\0') {
+    return false;
+  }
+  char const *p = got;
+  for (int i = 0; i < count; i++) {
+    double v = 0.0;
+    if (!parse_num(p, &e, &v) || *e != ',' || !num_eq(v, w)) {
+      return false;
+    }
+    p = e + 1;
+  }
+  size_t const il = sizeof(s_instant) - 1;
+  return strncmp(p, s_instant, il) == 0 && (p[il] == ',' || p[il] == '\0');
+}
+
+// 「パーツ1=」〜「パーツ16=」の行か
+static bool is_part_line(char const *s, size_t n) {
+  static char const pk[] = "パーツ";
+  size_t const pl = sizeof(pk) - 1;
+  if (n <= pl || memcmp(s, pk, pl) != 0) {
+    return false;
+  }
+  size_t i = pl;
+  int v = 0;
+  while (i < n && s[i] >= '0' && s[i] <= '9') {
+    v = v * 10 + (s[i] - '0');
+    if (v > NPARTS) {
+      return false;
+    }
+    i++;
+  }
+  return i > pl && i < n && s[i] == '=' && v >= 1;
+}
+
+// 中身の文の、比べる行を順に出す(見出しの部分は frame= などが変わるので除く。効果 0 のパーツ1〜16 も除く。効果の見出しは含める)
+struct cmp_iter {
+  struct liter it;
+  int cur;
+};
+
+static bool cmp_next(struct cmp_iter *c, char const **ls, size_t *ln) {
+  char const *s;
+  size_t n;
+  while (next_line(&c->it, &s, &n)) {
+    int ei = 0;
+    int k = line_section(s, n, &ei);
+    if (k == sec_head) {
+      c->cur = -1;
+      continue;
+    }
+    if (k == sec_effect || k == sec_other) {
+      c->cur = k == sec_effect ? ei : -3;
+    } else if (c->cur == -1 || c->cur == -2 || (c->cur == 0 && is_part_line(s, n))) {
+      continue;
+    }
+    *ls = s;
+    *ln = n;
+    return true;
+  }
+  return false;
+}
+
+// 区切る前と後の中身の文で、パーツ1〜16 と見出しの部分のほかが、同じ順に同じか。違えば、最初の違いを結果の文に添える
+static bool others_same(struct ss_run *run, char const *before, char const *after) {
+  struct cmp_iter a = {{before, before + strlen(before)}, -2};
+  struct cmp_iter b = {{after, after + strlen(after)}, -2};
+  for (;;) {
+    char const *s1 = NULL;
+    char const *s2 = NULL;
+    size_t n1 = 0;
+    size_t n2 = 0;
+    bool const h1 = cmp_next(&a, &s1, &n1);
+    bool const h2 = cmp_next(&b, &s2, &n2);
+    if (!h1 && !h2) {
+      return true;
+    }
+    if (h1 && h2 && n1 == n2 && memcmp(s1, s2, n1) == 0) {
+      continue;
+    }
+    static char const none[] = "(無い)";
+    char c1[96];
+    char c2[96];
+    clip_utf8(c1, sizeof(c1), h1 ? s1 : none, h1 ? n1 : sizeof(none) - 1);
+    clip_utf8(c2, sizeof(c2), h2 ? s2 : none, h2 ? n2 : sizeof(none) - 1);
+    set_detail(run, "「%s」が「%s」に", c1, c2);
+    return false;
+  }
+}
+
+// 中間点を打ったオブジェクトを、区切る前の形に戻す: 消して、元の文から作り直す(同じ編集の中。作ったものは消さないので、SDK の決まりに合う)。
+// 消しても残っているとき(消すのが編集の終わりまで遅れる作りか、消えない)は、2 つ目の編集(ss_run_restore)に回す
+static void mid_undo(struct ss_run *run,
+                     struct aviutl2_edit_section *edit,
+                     struct obj const *o,
+                     bool is_focus,
+                     aviutl2_object_handle *new_focus,
+                     char **restore) {
+  run->fail_changed = true;
+  edit->delete_object(o->h);
+  aviutl2_object_handle left = edit->find_object(o->layer, o->start);
+  if (left) {
+    struct aviutl2_object_layer_frame lf = edit->get_object_layer_frame(left);
+    if (lf.layer == o->layer && lf.start <= o->end) {
+      run->restore_alias = *restore;
+      *restore = NULL;
+      return;
+    }
+  }
+  run->restore_ran = true;
+  run->restore_recreated = true;
+  int const len = o->end - o->start + 1;
+  aviutl2_object_handle h = edit->create_object_from_alias(*restore, o->layer, o->start, len);
+  if (!h || !same_lf(edit->get_object_layer_frame(h), o->layer, o->start, o->end)) {
+    return;
+  }
+  char const *got = edit->get_object_alias(h);
+  if (!got || !effect0_same(*restore, got)) {
+    return;
+  }
+  set_name_if_needed(edit, h, o->name);
+  if (is_focus) {
+    *new_focus = h;
+  }
+  run->restore_ok = true;
+}
+
+static void part_item(wchar_t *item, size_t cap, int p) {
+  _snwprintf(item, cap, L"パーツ%d", p + 1);
+  item[cap - 1] = L'\0';
+}
+
+// 1 つのパーツ上書き@PSDToolKit に中間点を打ち、パーツ1〜16 を瞬間移動にする。止めるとき(打てない・合わない)は false
+// (変えていたら、mid_undo で区切る前の形に戻す)
+static bool mid_one(struct ss_run *run,
+                    struct aviutl2_edit_section *edit,
+                    struct obj *o,
+                    bool is_focus,
+                    aviutl2_object_handle *new_focus) {
+  int const nk = o->ncut;
+  int const npt = nk + 2; // 点の数(頭・中間点・終わり)
+  bool ok = false;
+  char *restore = NULL;
+  char *vals[NPARTS] = {0};
+  char *want = NULL;
+  char t1[32];
+  char t2[32];
+  char c1[96];
+  char c2[96];
+  wchar_t item[16];
+  run->ncreated = 0;
+  if (!edit->create_object_section || !edit->get_object_section_frame || !edit->get_object_item_value ||
+      !edit->set_object_item_value || !edit->get_object_section_num) {
+    set_fail(run, o, fail_api, 0, nk, is_focus);
+    goto cleanup;
+  }
+  restore = build_piece_alias(o->alias, o->end - o->start + 1);
+  if (!restore) {
+    set_fail(run, o, fail_build, 0, nk, is_focus);
+    goto cleanup;
+  }
+  // 打つ前の、パーツ1〜16 の値(動きのあるものは、区切る所を決めるときに外してある)
+  for (int p = 0; p < NPARTS; p++) {
+    part_item(item, sizeof(item) / sizeof(item[0]), p);
+    char const *v = edit->get_object_item_value(o->h, s_ptk_psd_effect_w, item);
+    char const *e = NULL;
+    double x = 0.0;
+    if (!v || !parse_num(v, &e, &x) || *e != '\0') {
+      set_fail(run, o, fail_build, p + 1, nk, is_focus);
+      goto cleanup;
+    }
+    vals[p] = dup_s(v);
+    if (!vals[p]) {
+      run->oom = true;
+      set_fail(run, o, fail_build, p + 1, nk, is_focus);
+      goto cleanup;
+    }
+  }
+  // get_object_section_frame の数え方: 0 番の区間の頭がオブジェクトの頭と同じならシーンのフレーム、0 ならオブジェクトの頭から数えたもの
+  int const f0 = edit->get_object_section_frame(o->h, 0);
+  int const base = f0 == o->start ? 0 : (f0 == 0 ? o->start : INT_MIN);
+  if (base == INT_MIN) {
+    set_fail(run, o, fail_position, 0, nk, is_focus);
+    set_detail(run, "打つ前の最初の区間の頭が %d(オブジェクトの頭は %d)", f0, o->start);
+    goto cleanup; // まだ何も変えていない
+  }
+  // 中間点を、頭の順に打つ。打つたびに、その中間点の位置を確かめる(違えば、どれだけずれたかを知らせる)
+  for (int k = 0; k < nk; k++) {
+    if (!edit->create_object_section(o->h, o->cuts[k].f)) {
+      set_fail(run, o, fail_create, k + 1, nk, is_focus);
+      fmt_time(t1, sizeof(t1), o->cuts[k].f, run->fps);
+      set_detail(run, "%s", t1);
+      if (k == 0 && edit->get_object_section_num(o->h) == 1) {
+        goto cleanup; // まだ何も変わっていない
+      }
+      goto undo;
+    }
+    int const num = edit->get_object_section_num(o->h);
+    int const f = edit->get_object_section_frame(o->h, k + 1);
+    if (num == k + 2 && f >= 0 && f + base == o->cuts[k].f) {
+      continue;
+    }
+    set_fail(run, o, fail_position, k + 1, nk, is_focus);
+    fmt_time(t1, sizeof(t1), o->cuts[k].f, run->fps);
+    if (num != k + 2) {
+      set_detail(run, "%s に打つと、区間が %d(%d のはず)", t1, num, k + 2);
+    } else if (f < 0) {
+      set_detail(run, "%s に打った中間点の位置が読めない", t1);
+    } else {
+      fmt_time(t2, sizeof(t2), f + base, run->fps);
+      set_detail(run, "%s に打つと %s に", t1, t2);
+    }
+    goto undo;
+  }
+  // 打ち終えたあと、オブジェクトの位置・区間の数・すべての中間点の位置をもう一度確かめる
+  {
+    struct aviutl2_object_layer_frame lf = edit->get_object_layer_frame(o->h);
+    if (!same_lf(lf, o->layer, o->start, o->end)) {
+      set_fail(run, o, fail_position, 0, nk, is_focus);
+      set_detail(run, "オブジェクトの位置が変わった");
+      goto undo;
+    }
+    int const num = edit->get_object_section_num(o->h);
+    if (num != nk + 1) {
+      set_fail(run, o, fail_position, 0, nk, is_focus);
+      set_detail(run, "%d か所に打つと、区間が %d", nk, num);
+      goto undo;
+    }
+    for (int k = 1; k <= nk; k++) {
+      int const f = edit->get_object_section_frame(o->h, k);
+      if (f >= 0 && f + base == o->cuts[k - 1].f) {
+        continue;
+      }
+      set_fail(run, o, fail_position, k, nk, is_focus);
+      fmt_time(t1, sizeof(t1), o->cuts[k - 1].f, run->fps);
+      if (f < 0) {
+        set_detail(run, "%s に打った中間点の位置が読めない", t1);
+      } else {
+        fmt_time(t2, sizeof(t2), f + base, run->fps);
+        set_detail(run, "%s に打つと %s に", t1, t2);
+      }
+      goto undo;
+    }
+  }
+  // パーツ1〜16 を、どの点も元の値のまま瞬間移動に
+  for (int p = 0; p < NPARTS; p++) {
+    struct sbuf wb = {0};
+    for (int i = 0; i < npt; i++) {
+      sb_add(&wb, vals[p]);
+      sb_add(&wb, ",");
+    }
+    sb_add(&wb, s_instant);
+    sb_add(&wb, ",0");
+    free(want);
+    want = sb_take(&wb);
+    if (!want) {
+      run->oom = true;
+      set_fail(run, o, fail_value, p + 1, nk, is_focus);
+      goto undo;
+    }
+    part_item(item, sizeof(item) / sizeof(item[0]), p);
+    bool const set = edit->set_object_item_value(o->h, s_ptk_psd_effect_w, item, want);
+    char const *got = set ? edit->get_object_item_value(o->h, s_ptk_psd_effect_w, item) : NULL;
+    if (set && got && instant_same(got, vals[p], npt)) {
+      continue;
+    }
+    set_fail(run, o, fail_value, p + 1, nk, is_focus);
+    clip_utf8(c1, sizeof(c1), want, strlen(want));
+    if (!set) {
+      set_detail(run, "「%s」を書けなかった", c1);
+    } else if (!got) {
+      set_detail(run, "「%s」と書いたあと、読めなかった", c1);
+    } else {
+      clip_utf8(c2, sizeof(c2), got, strlen(got));
+      set_detail(run, "「%s」と書くと「%s」に", c1, c2);
+    }
+    goto undo;
+  }
+  // ほかの値(パーツ1〜16 と、見出しの部分のほか)が変わっていないか
+  {
+    char const *after = edit->get_object_alias(o->h);
+    if (!after) {
+      set_fail(run, o, fail_other, 0, nk, is_focus);
+      set_detail(run, "区切ったあとの中身を読めなかった");
+      goto undo;
+    }
+    if (!others_same(run, o->alias, after)) {
+      set_fail(run, o, fail_other, 0, nk, is_focus);
+      goto undo;
+    }
+  }
+  ok = true;
+  goto cleanup;
+
+undo:
+  mid_undo(run, edit, o, is_focus, new_focus, &restore);
+
+cleanup:
+  for (int p = 0; p < NPARTS; p++) {
+    free(vals[p]);
+  }
+  free(want);
+  free(restore);
+  return ok;
+}
+
 void ss_run_split(struct ss_run *run, struct aviutl2_edit_section *edit) {
   struct objv objs = {0};
   struct piece *sel = NULL;
@@ -1207,11 +1619,21 @@ void ss_run_split(struct ss_run *run, struct aviutl2_edit_section *edit) {
       o->selected = false;
       continue;
     }
+    if (run->mid_mode && o->kind != kind_ptk_psd) {
+      run->mid_list++;
+      o->selected = false; // 値が一覧から選ぶもの(--select)で、中間点ごとに変えられない
+      continue;
+    }
     if (!o->chara || !o->chara[0]) {
       if (is_ptk_kind(o->kind)) {
         run->no_chara++;
       }
       o->selected = false; // キャラが決まらないので分けない
+      continue;
+    }
+    if (run->mid_mode && o->mid) {
+      run->has_mid++;
+      o->selected = false; // もう中間点がある
       continue;
     }
     struct grp *g = find_grp(run, o->kind, o->chara, true);
@@ -1246,7 +1668,9 @@ void ss_run_split(struct ss_run *run, struct aviutl2_edit_section *edit) {
         continue;
       }
       bool const is_focus = focus && flf.layer == o->layer && flf.start == o->start;
-      if (!split_one(run, edit, o, is_focus, &new_focus)) {
+      bool const done =
+          run->mid_mode ? mid_one(run, edit, o, is_focus, &new_focus) : split_one(run, edit, o, is_focus, &new_focus);
+      if (!done) {
         stopped = true;
         continue;
       }
@@ -1270,7 +1694,7 @@ cleanup:
 // ---------------------------------------------------------------- 2 つ目の編集(作り直し)
 
 static bool fail_needs_restore(int fail) {
-  return fail == fail_delete || fail == fail_create || fail == fail_position || fail == fail_value;
+  return fail == fail_delete || fail == fail_create || fail == fail_position || fail == fail_value || fail == fail_other;
 }
 
 bool ss_run_needs_restore(struct ss_run const *run) { return run->restore_alias != NULL && fail_needs_restore(run->fail); }
@@ -1292,10 +1716,11 @@ void ss_run_restore(struct ss_run *run, struct aviutl2_edit_section *edit) {
     edit->delete_object(h);
   }
   // 元が、元の位置にそのまま残っていれば(消えていなかった)、作り直さない
+  // (中間点のときは、残っているのは中間点を打ったものなので、戻せていない)
   {
     aviutl2_object_handle h = edit->find_object(run->fail_layer, run->fail_start);
     if (h && same_lf(edit->get_object_layer_frame(h), run->fail_layer, run->fail_start, run->fail_end)) {
-      run->restore_ok = run->restore_missing == 0;
+      run->restore_ok = !run->mid_mode && run->restore_missing == 0;
       return;
     }
   }
@@ -1339,14 +1764,14 @@ static char const *kind_label(int kind) {
   }
 }
 
-static void add_skip_list(struct sbuf *b, char const *head, int already, int near_end, int moving) {
+static void add_skip_list(struct sbuf *b, char const *head, int already, int near_end, int moving, bool mid) {
   if (!already && !near_end && !moving) {
     return;
   }
   sb_addf(b, "    %s: ", head);
   char const *sep = "";
   if (already) {
-    sb_addf(b, "%sもう分割してある %d", sep, already);
+    sb_addf(b, "%s%s %d", sep, mid ? "もう区切りがある" : "もう分割してある", already);
     sep = "・";
   }
   if (near_end) {
@@ -1354,21 +1779,22 @@ static void add_skip_list(struct sbuf *b, char const *head, int already, int nea
     sep = "・";
   }
   if (moving) {
-    sb_addf(b, "%s動きのあるものなので分割しない %d", sep, moving);
+    sb_addf(b, "%s%s %d", sep, mid ? "動きのあるものなので区切らない" : "動きのあるものなので分割しない", moving);
   }
   sb_add(b, "\n");
 }
 
 static void add_groups(struct sbuf *b, struct ss_run const *run) {
+  bool const mid = run->mid_mode;
   for (int i = 0; i < run->ngrp; i++) {
     struct grp const *g = &run->grps[i];
     sb_addf(b, "・%sの%s(選んだ %d 個", g->chara, kind_label(g->kind), g->sel);
-    if (g->made > 0) {
+    if (!mid && g->made > 0) {
       sb_addf(b, " → %d 個", g->sel + g->made);
     }
     sb_add(b, "): ");
     if (g->cut + g->s_cut == 0) {
-      sb_add(b, "分割する所なし\n");
+      sb_add(b, mid ? "区切る所なし\n" : "分割する所なし\n");
     } else {
       sb_addf(b, "セリフの頭 %d か所", g->cut);
       if (g->s_cut) {
@@ -1376,37 +1802,114 @@ static void add_groups(struct sbuf *b, struct ss_run const *run) {
       }
       sb_add(b, "\n");
     }
-    add_skip_list(b, "分割しなかったセリフの頭", g->already, g->near_end, g->moving);
-    add_skip_list(b, "分割しなかった立ち絵の頭", g->s_already, g->s_near_end, g->s_moving);
+    add_skip_list(b, mid ? "区切らなかったセリフの頭" : "分割しなかったセリフの頭", g->already, g->near_end, g->moving, mid);
+    add_skip_list(b, mid ? "区切らなかった立ち絵の頭" : "分割しなかった立ち絵の頭", g->s_already, g->s_near_end, g->s_moving,
+                  mid);
     if (g->stand_unknown) {
-      sb_add(b, "    中間点のある立ち絵があるので、立ち絵の頭では分割していません\n");
+      sb_add(b, mid ? "    中間点のある立ち絵があるので、立ち絵の頭では区切っていません\n"
+                    : "    中間点のある立ち絵があるので、立ち絵の頭では分割していません\n");
     }
   }
 }
 
 static void add_notes(struct sbuf *b, struct ss_run const *run) {
+  bool const mid = run->mid_mode;
   if (run->used_focus) {
     sb_add(b, "(選んであるオブジェクトが無かったので、設定の画面に出ているオブジェクトを使いました)\n");
+  }
+  if (run->mid_list) {
+    sb_addf(b,
+            "選んだもののうち、パーツ上書き@<名前>.ptk・表情パレット %d 個は、そのままにしました(値が一覧から選ぶもので、"
+            "中間点ごとには変えられないため。分割するときは、右クリックの「表情分割」を使ってください)。\n",
+            run->mid_list);
+  }
+  if (run->has_mid) {
+    sb_addf(b, "もう中間点のあるパーツ上書き@PSDToolKit %d 個は、そのままにしました。\n", run->has_mid);
   }
   if (run->not_target) {
     sb_addf(b, "選んだもののうち、パーツ上書き・表情パレットではない %d 個は、そのままにしました。\n", run->not_target);
   }
   if (run->no_chara) {
-    sb_addf(b, "キャラクターID が空のパーツ上書き %d 個は、キャラが決まらないので分割していません。\n", run->no_chara);
+    sb_addf(b, "キャラクターID が空のパーツ上書き %d 個は、キャラが決まらないので%sいません。\n", run->no_chara,
+            mid ? "区切って" : "分割して");
   }
   if (run->unreadable) {
     sb_addf(b, "中身を読めなかったオブジェクトが %d 個ありました(セリフの頭として数えていません)。\n", run->unreadable);
   }
 }
 
+// 中間点で止めたときの文
+static void add_mid_fail(struct sbuf *b, struct ss_run const *run) {
+  char t1[32];
+  char t2[32];
+  fmt_time(t1, sizeof(t1), run->fail_start, run->fps);
+  fmt_time(t2, sizeof(t2), run->fail_end, run->fps);
+  char const *d = run->fail_detail ? run->fail_detail : "";
+  sb_add(b, "途中で止めました。\n\n");
+  sb_addf(b, "%sの%s(レイヤー %d・%s〜%s)", run->fail_chara ? run->fail_chara : "", kind_label(run->fail_kind),
+          run->fail_layer + 1, t1, t2);
+  switch (run->fail) {
+  case fail_api:
+    sb_add(b, "に、中間点を打てませんでした(この AviUtl2 には、中間点を打つ関数がありません)。\n");
+    break;
+  case fail_build:
+    if (run->fail_piece > 0) {
+      sb_addf(b, "のパーツ%d の値を読めなかったので、区切らずに止めました。\n", run->fail_piece);
+    } else {
+      sb_add(b, "の中身を読めなかったので、区切らずに止めました。\n");
+    }
+    break;
+  case fail_create:
+    sb_addf(b, "に、%d か所のうち %d か所目(%s)の中間点を打てませんでした。\n", run->fail_npiece, run->fail_piece, d);
+    break;
+  case fail_position:
+    sb_addf(b, "に打った中間点が、違う所にできました(%s)。\n", d);
+    break;
+  case fail_value:
+    sb_addf(b, "のパーツ%d を瞬間移動にできませんでした(%s)。\n", run->fail_piece, d);
+    break;
+  case fail_other:
+    sb_addf(b, "の、パーツ1〜16 のほかの値が変わりました(%s)。\n", d);
+    break;
+  default:
+    sb_add(b, "で止まりました。\n");
+    break;
+  }
+  if (!run->fail_changed) {
+    sb_add(b, "このオブジェクトは変えていません。\n");
+  } else if (run->restore_ok) {
+    sb_add(b, "このオブジェクトは、区切る前の形に作り直しました。\n");
+  } else if (run->restore_unavailable || !run->restore_ran) {
+    sb_add(b, "作り直しを始められませんでした。元に戻す(Ctrl+Z)で、区切る前に戻してください。\n");
+  } else {
+    sb_add(b, "区切る前の形に戻せませんでした。元に戻す(Ctrl+Z)で、区切る前に戻してください。\n");
+  }
+  if (run->objects_split > 0) {
+    sb_addf(b, "それまでに区切った %d 個(%d か所)は、区切ったままです。\n", run->objects_split, run->total_cut);
+  }
+  if (run->left_unsplit > 0) {
+    sb_addf(b, "残りの %d 個は、区切っていません。\n", run->left_unsplit);
+  }
+  if (run->objects_split > 0 && (!run->fail_changed || run->restore_ok)) {
+    // 作り直しが 2 つ目の編集なら、元に戻すも 2 回
+    sb_addf(b, "すべてを区切る前に戻すときは、元に戻す(Ctrl+Z)を %d 回押してください。\n",
+            run->fail_changed && run->restore_alias ? 2 : 1);
+  }
+}
+
 wchar_t *ss_run_message(struct ss_run const *run, bool *warning) {
   struct sbuf b = {0};
   bool warn = false;
+  bool const mid = run->mid_mode;
   char t1[32];
   char t2[32];
   if (!run->ran) {
-    sb_add(&b, "分割の処理が動きませんでした。何も変えていません。\n");
+    sb_add(&b, mid ? "中間点で区切る処理が動きませんでした。何も変えていません。\n"
+                   : "分割の処理が動きませんでした。何も変えていません。\n");
     warn = true;
+  } else if (run->fail != fail_none && mid) {
+    warn = true;
+    add_mid_fail(&b, run);
   } else if (run->fail != fail_none) {
     warn = true;
     fmt_time(t1, sizeof(t1), run->fail_start, run->fps);
@@ -1455,19 +1958,29 @@ wchar_t *ss_run_message(struct ss_run const *run, bool *warning) {
     if (needs && run->restore_ok && run->restore_recreated) {
       sb_add(&b, "すべてを分割する前に戻すときは、元に戻す(Ctrl+Z)を 2 回押してください(1 回目で作り直しが、2 回目で分割したのが戻ります)。\n");
     }
+  } else if (run->selected_total == 0 && mid) {
+    sb_add(&b, "オブジェクトが選ばれていません。パーツ上書き@PSDToolKit を選んでから、右クリックの「表情分割(中間点)」を使ってください。\n");
+    warn = true;
   } else if (run->selected_total == 0) {
     sb_add(&b, "オブジェクトが選ばれていません。パーツ上書き(パーツ上書き@PSDToolKit・パーツ上書き@<名前>.ptk)か"
                "表情パレット(<キャラ>@表情パレット)を選んでから、右クリックの「表情分割」を使ってください。\n");
+    warn = true;
+  } else if (run->ngrp == 0 && mid) {
+    sb_addf(&b,
+            "選んだ %d 個の中に、中間点で区切るもの(キャラクターID があり、中間点の無いパーツ上書き@PSDToolKit)がありません。"
+            "何も変えていません。\n",
+            run->selected_total);
     warn = true;
   } else if (run->ngrp == 0) {
     sb_addf(&b, "選んだ %d 個の中に、分割するもの(キャラクターID のあるパーツ上書き・表情パレット)がありません。何も変えていません。\n",
             run->selected_total);
     warn = true;
   } else if (run->total_cut == 0) {
-    sb_add(&b, "分割する所はありませんでした。何も変えていません。\n\n");
+    sb_add(&b, mid ? "中間点で区切る所はありませんでした。何も変えていません。\n\n"
+                   : "分割する所はありませんでした。何も変えていません。\n\n");
     add_groups(&b, run);
   } else {
-    sb_addf(&b, "表情を分割しました: %d か所\n\n", run->total_cut);
+    sb_addf(&b, mid ? "表情を中間点で区切りました: %d か所\n\n" : "表情を分割しました: %d か所\n\n", run->total_cut);
     add_groups(&b, run);
   }
   if (run->oom) {
